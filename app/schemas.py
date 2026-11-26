@@ -60,4 +60,73 @@ class StepRequest(BaseModel):
 
 
 class RebootRequest(BaseModel):
+    """模拟重启；``evidence`` 控制是否把本次实际启动的镜像留证。"""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "note": "装了两页后设备重启",
+                "evidence": {"enabled": True, "read_now_pages": 2},
+            }
+        }
+    )
+
     note: Optional[str] = Field(default=None, description="本次模拟重启的备注")
+    evidence: Optional["EvidenceCaptureRequest"] = Field(
+        default=None,
+        description="留证选项；省略等同于 enabled=false（不留证）",
+    )
+
+
+class EvidenceCaptureRequest(BaseModel):
+    """一次启动的可选留证参数。
+
+    * ``enabled``：是否留证；默认 false。
+    * ``read_now_pages``：创建后立即落盘多少页（0 表示只建索引并立即暂停）；
+      其余页进入暂停，可稍后用 ``/continue`` 继续写。
+    * ``fail_after_pages``：模拟写到第 N 页时失败；用于验证“写失败不影响启动”。
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {"enabled": True, "read_now_pages": 1},
+        }
+    )
+
+    enabled: bool = Field(default=True, description="是否留证")
+    read_now_pages: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=16,
+        description="创建后立即落盘的页数；省略则一次写完，0 则建好后立即暂停",
+    )
+    fail_after_pages: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=16,
+        description="模拟写到第 N 页时失败；失败不阻断启动",
+    )
+
+
+class EvidenceContinueRequest(BaseModel):
+    pages: Optional[int] = Field(
+        default=None, ge=1, le=16, description="本次继续写多少页；省略则写完剩余页"
+    )
+    fail: bool = Field(
+        default=False, description="true 时模拟本次继续写失败（取证标失败、释放额度）"
+    )
+
+
+class EvidenceReadRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"start_page": 0, "pages": 2, "max_bytes": 256}}
+    )
+
+    start_page: int = Field(default=0, ge=0, le=15, description="起始页号（0 起）")
+    pages: int = Field(default=1, ge=1, le=2, description="读取页数，单次最多 2 页")
+    max_bytes: int = Field(
+        default=256, ge=1, le=256, description="每页最多返回字节数，至多 256"
+    )
+
+
+RebootRequest.model_rebuild()

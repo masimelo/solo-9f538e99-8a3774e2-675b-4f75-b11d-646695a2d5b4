@@ -25,26 +25,47 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import RedirectResponse
 
+from . import evidence as ev
 from . import firmware as fw
-from .schemas import InitRequest, PlanRequest, RebootRequest, StepRequest
+from .schemas import (
+    EvidenceContinueRequest,
+    EvidenceReadRequest,
+    InitRequest,
+    PlanRequest,
+    RebootRequest,
+    StepRequest,
+)
 from .storage import Store, get_meta, set_meta
 
 OPS_LOCK = threading.RLock()
 store = Store()
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # 服务（可能是异常退出后）启动：未完成取证标失败并清理残留正文
+    with OPS_LOCK, store.tx() as conn:
+        ev.recover(conn)
+    yield
+
+
 app = FastAPI(
     title="网关固件 A/B 分批传输与试启动回退演练",
-    version="1.0.0",
+    version="1.1.0",
+    lifespan=lifespan,
     description=(
         "慢链路固件升级本地模拟：SQLite 持久化分区/进度，每页 256B、最多 16 页；"
         "支持备用区同页沿用、raw / XOR+zlib 两种传输编码、两项上限组合受理、"
         "单步传写、断点续装、SHA-256 校验门、试启动确认与未确认回退。\n\n"
+        "模拟重启时可选留证：把本次实际启动的固件镜像写入独立取证卷（正文上限 "
+        "4352B，含暂停时的暂存），取证号写入对应启动日志。\n\n"
         "交互入口：先 `POST /api/admin/init` 初始化 A/B（默认从 A 启动），"
         "可用 `GET /demo/plan-request` 生成可直接提交的目标镜像请求体。"
     ),
@@ -249,6 +270,46 @@ def add_boot_event(
     return cur.lastrowid
 
 
+def attach_evidence_to_event(conn, event_id: int, capture: dict) -> dict:
+    """把留证结果写进对应启动日志的 summary（取证号 / 状态 / 失败原因）。"""
+    row = conn.execute(
+        "SELECT summary_json FROM boot_events WHERE id=?", (event_id,)
+    ).fetchone()
+    summary = json.loads(row["summary_json"] or "{}") if row else {}
+    if capture.get("ok"):
+        ev_row = ev.get_evidence(conn, capture["evidence_id"])
+        summary["evidence"] = ev.evidence_summary(conn, ev_row, detail=False)
+    else:
+        summary["evidence"] = {
+            "evidence_id": capture.get("evidence_id"),
+            "status": "failed",
+            "error_code": capture.get("error_code"),
+            "failure_reason": capture.get("error_code"),
+            "message": capture.get("message"),
+        }
+        summary["evidence_failure_note"] = capture.get("message")
+    conn.execute(
+        "UPDATE boot_events SET summary_json=? WHERE id=?",
+        (json.dumps(summary, ensure_ascii=False), event_id),
+    )
+    return summary["evidence"]
+
+
+def live_evidence_block(conn, block: Optional[dict]) -> Optional[dict]:
+    """日志里的取证块按当前状态刷新（删除 / 失败即时可见）。"""
+    if not isinstance(block, dict) or not block.get("evidence_id"):
+        return block
+    row = conn.execute(
+        "SELECT * FROM evidence WHERE id=?", (block["evidence_id"],)
+    ).fetchone()
+    if row is None:
+        return block
+    fresh = ev.evidence_summary(conn, row, detail=False)
+    # 失败/超额时原本没有取证行，保留日志里的原因说明
+    fresh["message"] = block.get("message")
+    return fresh
+
+
 # --------------------------------------------------------------------------- #
 # 基础信息
 # --------------------------------------------------------------------------- #
@@ -265,6 +326,8 @@ def root() -> dict:
             "POST /api/installs/{id}/verify （最后一步会自动校验）",
             "POST /api/boot/reboot （verified 后第一次重启=试启动）",
             "POST /api/boot/confirm （试启动后确认；不确认再次 reboot 即回退）",
+            "reboot 时可传 evidence.enabled=true 把本次启动镜像留证",
+            "GET /api/evidence/{id}/pages?start_page=0&pages=2 查询原始页",
         ],
     }
 
@@ -302,6 +365,7 @@ def initialize(req: InitRequest) -> dict:
     with OPS_LOCK, store.tx() as conn:
         for table in ("plan_pages", "sessions", "boot_events", "partitions", "meta"):
             conn.execute(f"DELETE FROM {table}")  # noqa: S608 (固定表名)
+        ev.purge_all(conn)
         ts = now_iso()
         conn.execute(
             "INSERT INTO partitions(slot, data, updated_at) VALUES(?,?,?)",
@@ -809,6 +873,65 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
             reason=(reason + (f"；备注: {req.note}" if req.note else "")),
             summary=summary,
         )
+
+        # 可选留证：把本次实际启动读出的镜像写入独立取证卷。
+        # 留证失败（超额 / 写失败 / 内部错误）不影响本次启动结果。
+        evidence_result: Optional[dict] = None
+        evidence_block: Optional[dict] = None
+        capture_req = req.evidence
+        if capture_req is not None and capture_req.enabled:
+            # 体积上限直接由 start_capture 判定；任何异常都只记录，不阻断启动
+            try:
+                capture = ev.start_capture(
+                    conn,
+                    boot_event_id=event_id,
+                    boot_role=role,
+                    selected_slot=selected_slot,
+                    image=data,
+                    write_now_pages=capture_req.read_now_pages,
+                    fail_after_pages=capture_req.fail_after_pages,
+                )
+            except Exception as exc:  # noqa: BLE001 - 留证失败绝不阻断启动
+                capture = {
+                    "ok": False,
+                    "status": "failed",
+                    "error_code": "EVIDENCE_INTERNAL_ERROR",
+                    "message": f"留证内部错误：{exc}；启动照常完成",
+                }
+            evidence_block = attach_evidence_to_event(conn, event_id, capture)
+            summary["evidence"] = evidence_block
+            if capture.get("ok"):
+                # 日志里补充留证镜像摘要，便于核对“当时启动的到底是哪版”
+                summary["image_sha256"] = evidence_block.get("image_sha256")
+                summary["image_size_bytes"] = evidence_block.get("image_size_bytes")
+            evidence_result = {
+                "requested": True,
+                "ok": bool(capture.get("ok")),
+                "evidence_id": capture.get("evidence_id"),
+                "status": evidence_block.get("status"),
+                "pending_pages": evidence_block.get("pending_pages"),
+                "capacity": ev.capacity(conn),
+            }
+            if not capture.get("ok"):
+                failure_note = capture.get("message") or "留证失败"
+                evidence_result["error_code"] = capture.get("error_code")
+                evidence_result["message"] = failure_note
+                # 启动日志补充失败原因（保留 evidence 块，说明未留证/失败）
+                summary["evidence"] = evidence_block
+                summary["evidence_failure_note"] = failure_note
+                conn.execute(
+                    "UPDATE boot_events SET summary_json=? WHERE id=?",
+                    (json.dumps(summary, ensure_ascii=False), event_id),
+                )
+        else:
+            evidence_result = {
+                "requested": False,
+                "ok": False,
+                "status": "not_requested",
+                "message": "本次重启未要求留证",
+                "capacity": ev.capacity(conn),
+            }
+
         result = {
             "event_id": event_id,
             "at": now_iso(),
@@ -818,6 +941,7 @@ def reboot(req: Optional[RebootRequest] = None) -> dict:
             "rolled_back": role == "rollback",
             "reason": reason,
             "summary": summary,
+            "evidence": evidence_result,
         }
         result["boot_state"] = boot_state(conn)
     return result
@@ -880,6 +1004,11 @@ def boot_logs(limit: int = 50) -> dict:
         ).fetchall()
         events = []
         for r in rows:
+            summary = json.loads(r["summary_json"])
+            if summary.get("evidence") is not None:
+                summary["evidence"] = live_evidence_block(
+                    conn, summary["evidence"]
+                )
             events.append(
                 {
                     "id": r["id"],
@@ -888,10 +1017,136 @@ def boot_logs(limit: int = 50) -> dict:
                     "selected_slot": r["selected_slot"],
                     "boot_role": r["boot_role"],
                     "reason": r["reason"],
-                    "summary": json.loads(r["summary_json"]),
+                    "evidence_id": (summary.get("evidence") or {}).get(
+                        "evidence_id"
+                    ),
+                    "summary": summary,
                 }
             )
-        return {"events": events, "boot_state": boot_state(conn)}
+        return {
+            "events": events,
+            "evidence_capacity": ev.capacity(conn),
+            "boot_state": boot_state(conn),
+        }
+
+
+# --------------------------------------------------------------------------- #
+# 独立取证卷
+# --------------------------------------------------------------------------- #
+
+def _ev_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except ev.EvidenceError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+
+@app.get("/api/evidence", tags=["evidence"])
+def list_evidence(limit: int = 50) -> dict:
+    """列出取证（含状态、实存字节、关联启动日志），并返回卷容量。"""
+    limit = max(1, min(limit, 200))
+    with store.tx() as conn:
+        require_initialized(conn)
+        rows = conn.execute(
+            "SELECT * FROM evidence ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return {
+            "evidence": [
+                ev.evidence_summary(conn, r, detail=False) for r in rows
+            ],
+            "capacity": ev.capacity(conn),
+            "max_bytes_per_read_page": ev.MAX_PAGE_BYTES,
+            "max_pages_per_read": ev.MAX_PAGES_PER_READ,
+        }
+
+
+@app.get("/api/evidence/capacity", tags=["evidence"])
+def evidence_capacity() -> dict:
+    with store.tx() as conn:
+        require_initialized(conn)
+        return {"capacity": ev.capacity(conn)}
+
+
+@app.get("/api/evidence/{evidence_id}", tags=["evidence"])
+def get_evidence(evidence_id: str) -> dict:
+    with store.tx() as conn:
+        require_initialized(conn)
+        row = _ev_call(ev.get_evidence, conn, evidence_id)
+        return {
+            "evidence": ev.evidence_summary(conn, row),
+            "capacity": ev.capacity(conn),
+        }
+
+
+@app.get("/api/evidence/{evidence_id}/pages", tags=["evidence"])
+def get_evidence_pages(
+    evidence_id: str,
+    start_page: int = 0,
+    pages: int = 1,
+    max_bytes: int = 256,
+) -> dict:
+    """GET 形式读取原始页：单次最多 2 页，每页至多 256B。"""
+    with OPS_LOCK, store.tx() as conn:
+        require_initialized(conn)
+        return _ev_call(
+            ev.read_pages, conn, evidence_id,
+            start=start_page, count=pages, max_bytes_per_page=max_bytes,
+        )
+
+
+@app.post("/api/evidence/{evidence_id}/read", tags=["evidence"])
+def read_evidence_pages(
+    evidence_id: str, req: Optional[EvidenceReadRequest] = None
+) -> dict:
+    """凭取证号 + 页号读取原始页；单次最多 2 页，每页至多 256B。"""
+    req = req or EvidenceReadRequest()
+    with OPS_LOCK, store.tx() as conn:
+        require_initialized(conn)
+        return _ev_call(
+            ev.read_pages, conn, evidence_id,
+            start=req.start_page, count=req.pages,
+            max_bytes_per_page=req.max_bytes,
+        )
+
+
+@app.post("/api/evidence/{evidence_id}/continue", tags=["evidence"])
+def continue_evidence(
+    evidence_id: str, req: Optional[EvidenceContinueRequest] = None
+) -> dict:
+    """继续写暂停中的取证；``fail=true`` 模拟写失败（标失败并释放额度）。"""
+    req = req or EvidenceContinueRequest()
+    with OPS_LOCK, store.tx() as conn:
+        require_initialized(conn)
+        result = _ev_call(
+            ev.continue_capture, conn, evidence_id,
+            pages=req.pages,
+            fail_after_pages=0 if req.fail else None,
+        )
+        row = ev.get_evidence(conn, evidence_id)
+        return {
+            "result": result,
+            "evidence": ev.evidence_summary(conn, row),
+            "capacity": ev.capacity(conn),
+        }
+
+
+@app.delete("/api/evidence/{evidence_id}", tags=["evidence"])
+def delete_evidence(evidence_id: str) -> dict:
+    """删除一份留证：日志显示已删除，其余仍可读，空出的额度立即可用。"""
+    with OPS_LOCK, store.tx() as conn:
+        require_initialized(conn)
+        _ev_call(ev.delete_capture, conn, evidence_id)
+        return {
+            "deleted": evidence_id,
+            "evidence": ev.evidence_summary(
+                conn, ev.get_evidence(conn, evidence_id)
+            ),
+            "capacity": ev.capacity(conn),
+        }
 
 
 # --------------------------------------------------------------------------- #
@@ -967,9 +1222,7 @@ def demo_plan_request(
 
 
 @app.get("/favicon.ico", include_in_schema=False)
-def favicon() -> "Response":
-    from fastapi import Response
-
+def favicon() -> Response:
     return Response(status_code=204)
 
 

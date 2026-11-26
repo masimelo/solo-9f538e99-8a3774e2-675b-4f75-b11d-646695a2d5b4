@@ -66,6 +66,47 @@ CREATE TABLE IF NOT EXISTS boot_events (
     reason      TEXT,
     summary_json TEXT NOT NULL
 );
+
+-- 取证索引：正文在独立取证卷，以下表只存元数据（索引不计卷容量）
+CREATE TABLE IF NOT EXISTS evidence (
+    id                TEXT PRIMARY KEY,
+    boot_event_id     INTEGER,
+    boot_role         TEXT NOT NULL,
+    selected_slot     TEXT NOT NULL,
+    status            TEXT NOT NULL,        -- writing|paused|complete|failed|deleted
+    page_count        INTEGER NOT NULL,
+    image_sha256      TEXT NOT NULL,
+    written_pages     INTEGER NOT NULL DEFAULT 0,
+    failure_reason    TEXT,
+    error_code        TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    deleted_at        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS evidence_pages (
+    evidence_id       TEXT NOT NULL REFERENCES evidence(id),
+    idx               INTEGER NOT NULL,
+    page_sha256       TEXT NOT NULL,
+    encoding          TEXT NOT NULL,        -- raw | zlib
+    blob_key          TEXT,                 -- 原始页 SHA-256；NULL 表示未落盘
+    stored_bytes      INTEGER NOT NULL DEFAULT 0,
+    stored_at         TEXT,
+    updated_at        TEXT,
+    PRIMARY KEY (evidence_id, idx)
+);
+
+CREATE TABLE IF NOT EXISTS evidence_blobs (
+    key          TEXT NOT NULL,
+    encoding     TEXT NOT NULL,
+    rel_path     TEXT NOT NULL,
+    stored_bytes INTEGER NOT NULL,
+    refcount     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (key, encoding)
+);
+
+CREATE INDEX IF NOT EXISTS idx_evidence_boot_event
+    ON evidence(boot_event_id);
 """
 
 DEFAULT_DB_PATH = "data/gateway.db"
@@ -109,6 +150,24 @@ class Store:
     def init_schema(self) -> None:
         with self.tx() as conn:
             conn.executescript(SCHEMA)
+            self._migrate(conn)
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """为早期库补齐新增列（幂等）。"""
+        additions = {
+            "evidence_pages": {"updated_at": "TEXT"},
+        }
+        for table, columns in additions.items():
+            existing = {
+                r["name"]
+                for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for name, decl in columns.items():
+                if name not in existing:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {decl}"  # noqa: S608
+                    )
 
 
 def get_meta(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:

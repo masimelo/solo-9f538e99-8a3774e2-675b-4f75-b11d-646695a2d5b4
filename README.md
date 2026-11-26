@@ -31,6 +31,10 @@ python3 -m venv .venv
    返回可直接粘贴给 `POST /api/installs/plan` 的 `request_body`（默认上限取无约束最优组合代价，必然受理）。
 3. `POST /api/installs/plan` → `POST /api/installs/current/step` 逐页传写。
 4. `POST /api/boot/reboot` 模拟重启；`POST /api/boot/confirm` 确认试启动。
+5. 可选留证：`POST /api/boot/reboot` 带
+   `{"evidence": {"enabled": true, "read_now_pages": 2}}` 会把本次实际启动的镜像写入独立取证卷，
+   取证号记入该启动日志；`read_now_pages` 只写前 2 页即暂停，之后用
+   `POST /api/evidence/{id}/continue` 继续、`GET /api/evidence/{id}/pages` 按页号查阅。
 
 ### 方式 B：Docker Compose
 
@@ -40,7 +44,8 @@ docker compose up --build
 ```
 
 `docker-compose.yml` 把 SQLite 放在命名卷 `gateway-data:/data`（容器内 `DB_PATH=/data/gateway.db`），
-重建/重启容器后安装进度仍在。
+把留证正文放在**独立命名卷** `gateway-evidence:/evidence`（容器内 `EVIDENCE_DIR=/evidence`），
+重建/重启容器后安装进度与取证都仍在。
 
 ---
 
@@ -53,6 +58,8 @@ docker compose up --build
 
 ```bash
 .venv/bin/python scripts/drill.py
+# 取证卷演练（16 页、暂停续写、分区覆写、超额、删除、异常重启）
+.venv/bin/python scripts/evidence_drill.py
 ```
 
 核心算法单测（不依赖网络/服务）：
@@ -63,8 +70,10 @@ docker compose up --build
 
 ### 实测结果（本仓库交付前实跑）
 
-- 单元测试：**7/7 通过**（镜像边界、hex/base64、XOR 还原、组合最优性独立穷举复核、16 个选择页 `2^16` 枚举性能）。
-- 端到端演练：**69 项断言全部通过**（`ALL DRILL CHECKS PASSED (69 assertions)`），其中实测到的一组逐页方案：
+- 单元测试：**18/18 通过**（原有 7 项算法测试 + 11 项取证卷测试）。
+- 端到端演练：`drill.py` **69 项断言全部通过**；`evidence_drill.py` **80 项断言全部通过**
+  （`ALL EVIDENCE DRILL CHECKS PASSED (80 assertions)`）。
+- 其中 `drill.py` 实测到的一组逐页方案：
 
 ```text
 page  0: raw      256B reads=0 (raw=256, xor=18)
@@ -113,7 +122,30 @@ boot    slot=B role=confirmed  SHA-256 校验失败：继续使用旧区，禁�
 | 试启动后确认才改默认区 | `POST /api/boot/confirm` 仅在 `boot_phase=trial` 时可用，唯一修改 `confirmed_slot` 的入口；否则 `409 NO_PENDING_TRIAL` |
 | 未确认再重启即回旧区 | trial 状态下再调 reboot：选旧 `confirmed_slot`、角色 `rollback`，会话置 `rolled_back`，清 trial/active；再 confirm 返回 409 |
 | 每次模拟启动读取所选分区并返回摘要 | reboot/confirm 都真实从 SQLite 读出整个分区，返回 `sha256/size_bytes/page_count/pages[].sha256_12`，并写 `boot_events`；`GET /api/boot/logs` 可查 |
-| docker compose | `Dockerfile`（python:3.11-slim + 健康检查）+ `docker-compose.yml`（命名卷持久化 `/data`） |
+| docker compose | `Dockerfile`（python:3.11-slim + 健康检查）+ `docker-compose.yml`（`/data` 数据卷 + `/evidence` 独立取证卷） |
+
+### 取证卷（模拟重启可选留证）
+
+| 需求 | 实现 |
+| --- | --- |
+| 模拟重启时可选留证 | `POST /api/boot/reboot` 的 `evidence.enabled=true`；默认不留证。`read_now_pages` 只写前 N 页即暂停，`fail_after_pages` 模拟写失败 |
+| 实际启动镜像写入独立取证卷 | 正文写 `EVIDENCE_DIR`（默认 `data/evidence`，Docker 中 `/evidence` 命名卷），与 SQLite 分区数据分离 |
+| 取证号记在对应启动日志 | 先写 `boot_events` 再建取证；`GET /api/boot/logs` 的事件带 `evidence_id` 与实时 `summary.evidence`（状态/实存字节/失败原因） |
+| 部分正文落盘后暂停，随后继续写或模拟失败 | `read_now_pages=K` -> 状态 `paused`，其余页对读取返回 `409 EVIDENCE_PAGE_NOT_WRITTEN`；`POST /api/evidence/{id}/continue`（body 可带 `fail=true`）继续或失败 |
+| 暂停时仍能查旧证的原页 | 已完成的其他取证不受影响，随时可读 |
+| 暂停时也能完成不留证的再次重启（含未确认试启动回退） | 留证完全不参与启动状态机；`evidence` 缺省即不留证 |
+| 继续写时即使分区已覆写，仍留当时的镜像 | 创建取证时把整份镜像编码页一次性写入取证卷块区；继续写只从块区读取，**不再读分区** |
+| 取证卷最多 4352B 正文，暂存也计 | `MAX_EVIDENCE_BYTES=4352`，只在创建时按“新增唯一块实存字节”校验；块在确认前后都占用额度 |
+| 压缩/差量按实存字节计，索引不计 | 每页取 `raw`/`zlib` 更短者入库；块按原始页 SHA-256 内容寻址，跨取证共享；SQLite 索引不计 |
+| 两份各 16 页且只差一页可同时留证 | 4096B + 新增 1 页 256B = 4352B，drill 实测两份同时留证 |
+| 超额或写失败时启动/回退照常 | 留证在启动决策与事件写入之后进行，任何留证异常只写日志，不影响响应中的启动结果 |
+| 日志说明留证失败原因 | `summary.evidence.error_code` + `summary.evidence_failure_note`（如 `EVIDENCE_CAPACITY_EXCEEDED` / `SIMULATED_WRITE_FAILURE`） |
+| 已有留证和可用额度不变 | 超额在建表前返回；写失败/删除只释放本份引用，drill 校验额度前后一致 |
+| 覆写后凭取证号+页号查原始页、当时摘要、实读条数 | `POST /api/evidence/{id}/read` 或 `GET /api/evidence/{id}/pages`，返回 `data_hex/data_base64/image_sha256/pages_read_at_boot` |
+| 单次最多读两条，每条至多 256B | `pages<=2`、`max_bytes<=256`，超限 `422`；`max_bytes` 更小时返回截断标记 |
+| 可查实存字节数 | `GET /api/evidence/capacity`、`GET /api/evidence` 与各读取响应里的 `capacity.used_bytes` |
+| 删除后日志显示已删除、其余可读、额度立即回收 | `DELETE /api/evidence/{id}`；日志 `summary.evidence.status=deleted`，共享块仍被其他取证引用则保留 |
+| 异常退出后再启动：已有取证可查，未完成标失败并清理 | FastAPI `lifespan` 启动时 `evidence.recover()`：`writing/paused` -> `failed/SERVICE_RESTART`，释放引用、删除残留块与 `.tmp` |
 
 ### 启动状态机
 
@@ -151,6 +183,11 @@ SHA-256 不通过时会话为 `failed`，任何 reboot 都不会试启动目标�
 | `POST /api/boot/confirm` | 确认当前试启动区为默认区 |
 | `GET  /api/boot/state` / `GET /api/boot/logs` | 启动状态 / 启动事件链 |
 | `GET  /demo/plan-request` | 生成贴 `/docs` 即可用的演示请求体 |
+| `GET  /api/evidence` / `GET /api/evidence/capacity` | 取证列表 / 取证卷实存字节与可用额度 |
+| `GET  /api/evidence/{id}` | 单份取证详情（含逐页实存字节、待写页、失败原因） |
+| `POST /api/evidence/{id}/read` / `GET /api/evidence/{id}/pages` | 按页号读取原始页（单次 ≤2 页，每页 ≤256B） |
+| `POST /api/evidence/{id}/continue` | 继续写暂停的取证；`fail=true` 模拟写失败 |
+| `DELETE /api/evidence/{id}` | 删除留证，立即释放额度 |
 
 计量口径：传输字节只计固件正文（raw=256/页，xor=zlib 正文长度，same=0），
 JSON/base64 封装与 HTTP 开销不计；基页读取每个 `xor_zlib` 页计 1 次。
@@ -165,10 +202,13 @@ app/
   storage.py    # SQLite schema、连接与 meta 助手
   schemas.py    # Pydantic 请求模型（/docs 示例）
   main.py       # FastAPI 路由、安装/启动状态机、事务
+  evidence.py   # 独立取证卷：内容寻址块区、4352B 额度、暂停/继续/失败/恢复
 scripts/
   drill.py      # 标准库端到端演练（自动拉起/硬杀/重启 uvicorn，69 项断言）
+  evidence_drill.py  # 取证卷演练（16 页、暂停续写、覆写、超额、删除、异常重启）
 tests/
   test_firmware.py  # unittest 核心算法测试
+  test_evidence.py  # 取证卷容量/暂停/读取/删除/恢复测试
 Dockerfile
 docker-compose.yml
 requirements.txt
@@ -194,3 +234,10 @@ requirements.txt
 6. **失败修复策略较简单**：`failed` 会话允许重新 `verify`，但没有“只重传坏页”的专用修复流程；
    `cancel` 不回滚已写字节（这是特性：这些页可在下一版规划时作为备用区 same 页沿用）。
 7. 尚未提供 Prometheus 指标 / 日志持久化文件，启动事件只查 SQLite。
+8. **取证卷的粒度与计费口径**：只按“页内容”去重与计费，16 页镜像若各页互不相同则
+   整份即 4096B；压缩页按 `zlib` 实存字节计。两份镜像“只差一页”指其余 15 页逐字节相同，
+   此时才能共用 15 个块并在 4352B 内同时留证（drill 已实测）。
+   读取接口每页最多 256B、每次最多 2 页，是接口层限制，不是存储限制。
+9. **取证只针对模拟重启（reboot）**：`confirm` 不另建留证；重启事件先落日志再建取证，
+   所以“日志里有没有取证号”与“留证成功与否”可分别核对。取证正文不在 SQLite 备份范围内，
+   需与 `gateway-evidence` 卷一起备份。

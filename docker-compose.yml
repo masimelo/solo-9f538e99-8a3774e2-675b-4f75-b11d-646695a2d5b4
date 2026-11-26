@@ -8,9 +8,13 @@ services:
     environment:
       # 容器内 SQLite 路径，落在命名卷上，重启/重建容器进度不丢
       DB_PATH: /data/gateway.db
+      # 独立取证卷：只存留证正文与索引，不占数据卷
+      EVIDENCE_DIR: /evidence
     volumes:
       - gateway-data:/data
+      - gateway-evidence:/evidence
     restart: unless-stopped
 
 volumes:
   gateway-data:
+  gateway-evidence:

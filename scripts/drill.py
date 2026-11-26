@@ -285,7 +285,7 @@ def main() -> int:
         resumed_indexes: list[int] = []
         verification = None
         while True:
-            code, resp = call("POST", f"/api/installs/current/step", {})
+            code, resp = call("POST", "/api/installs/current/step", {})
             if code == 409 and resp["detail"]["code"] == "NO_PENDING_PAGES":
                 break
             check("续传 step 200", code == 200, str(resp)[:300])

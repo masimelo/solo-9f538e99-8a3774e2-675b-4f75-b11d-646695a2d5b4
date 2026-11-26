@@ -2,7 +2,8 @@ FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    DB_PATH=/data/gateway.db
+    DB_PATH=/data/gateway.db \
+    EVIDENCE_DIR=/evidence
 
 WORKDIR /app
 
@@ -11,8 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
-RUN mkdir -p /data
-VOLUME ["/data"]
+RUN mkdir -p /data /evidence
+VOLUME ["/data", "/evidence"]
 
 EXPOSE 8000
 
